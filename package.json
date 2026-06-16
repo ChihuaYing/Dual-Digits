@@ -1,0 +1,13 @@
+{
+  "name": "dual-digits",
+  "version": "1.0.0",
+  "description": "Dual Digits, a 2v2 online number duel game.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}

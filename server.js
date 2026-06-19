@@ -1,4 +1,5 @@
 const http = require("http");
+const https = require("https");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
@@ -867,7 +868,20 @@ function handleWs(socket, req) {
   socket.on("error", leave);
 }
 
-const server = http.createServer(handleHttp);
+// Serve over HTTPS when TLS_CERT/TLS_KEY are provided (e.g. a self-signed cert),
+// otherwise plain HTTP. Phantom and other wallets only work in a secure context
+// (https:// or localhost), so remote IP access needs TLS.
+const tlsEnabled = Boolean(process.env.TLS_CERT && process.env.TLS_KEY);
+const server = tlsEnabled
+  ? https.createServer(
+      {
+        cert: fs.readFileSync(process.env.TLS_CERT),
+        key: fs.readFileSync(process.env.TLS_KEY)
+      },
+      handleHttp
+    )
+  : http.createServer(handleHttp);
+
 server.on("upgrade", (req, socket) => {
   if (req.headers.upgrade?.toLowerCase() !== "websocket") {
     socket.destroy();
@@ -878,7 +892,8 @@ server.on("upgrade", (req, socket) => {
 
 if (require.main === module) {
   server.listen(PORT, () => {
-    console.log(`Dual Digits is running at http://localhost:${PORT}`);
+    const scheme = tlsEnabled ? "https" : "http";
+    console.log(`Dual Digits is running at ${scheme}://localhost:${PORT}`);
   });
 }
 

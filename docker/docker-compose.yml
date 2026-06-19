@@ -5,6 +5,10 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
+      args:
+        # Set to your server's IP/domain to bake it into the cert SAN, e.g.
+        #   TLS_SAN="IP:203.0.113.5" docker compose -f docker/docker-compose.yml build
+        TLS_SAN: "${TLS_SAN:-DNS:localhost,IP:127.0.0.1}"
     image: dual-digits:latest
     container_name: dual-digits
     restart: unless-stopped
@@ -14,7 +18,11 @@ services:
     ports:
       - "${APP_PORT:-3000}:3000"
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/"]
+      test:
+        - CMD
+        - node
+        - -e
+        - "require('https').get({host:'127.0.0.1',port:3000,path:'/',rejectUnauthorized:false},r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"
       interval: 30s
       timeout: 5s
       retries: 3

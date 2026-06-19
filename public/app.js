@@ -1,11 +1,35 @@
 const app = document.querySelector("#app");
 
+// Identity (token + clientId) lives in sessionStorage, not localStorage, so that
+// each browser tab is an independent player that still survives a page refresh.
+// localStorage is shared across all tabs of the same browser, which would force
+// two tabs to share one identity and break playing against yourself.
+function loadSession() {
+  try {
+    return JSON.parse(sessionStorage.getItem("dual-digits-session") || "null");
+  } catch {
+    return null;
+  }
+}
+
+function saveSession(session) {
+  sessionStorage.setItem("dual-digits-session", JSON.stringify(session));
+}
+
+function clearSession() {
+  sessionStorage.removeItem("dual-digits-session");
+}
+
 const state = {
   ws: null,
   room: null,
-  session: JSON.parse(localStorage.getItem("dual-digits-session") || "null"),
+  session: loadSession(),
+  wallet: null,
   name: localStorage.getItem("dual-digits-name") || "",
   playerCount: Number(localStorage.getItem("dual-digits-player-count") || "4"),
+  authenticated: false,
+  authLoading: false,
+  authError: "",
   toast: "",
   formCode: "",
   seenEventId: null,
@@ -21,14 +45,25 @@ const state = {
 };
 
 function connect() {
+  if (!state.session?.token || state.ws) return;
   const protocol = location.protocol === "https:" ? "wss:" : "ws:";
   state.ws = new WebSocket(`${protocol}//${location.host}`);
-  state.ws.addEventListener("open", () => render());
+  state.ws.addEventListener("open", () => {
+    send("identify", { token: state.session.token });
+    render();
+  });
   state.ws.addEventListener("message", (event) => {
     const message = JSON.parse(event.data);
     if (message.type === "session") {
-      state.session = message.payload;
-      localStorage.setItem("dual-digits-session", JSON.stringify(state.session));
+      state.session = { ...state.session, ...message.payload };
+      state.wallet = message.payload.wallet;
+      state.authenticated = true;
+      state.authError = "";
+      if (!state.name && message.payload.name) {
+        state.name = message.payload.name;
+        localStorage.setItem("dual-digits-name", state.name);
+      }
+      saveSession(state.session);
     }
     if (message.type === "room") {
       state.room = message.payload;
@@ -36,11 +71,24 @@ function connect() {
       consumeEvent(message.payload.lastEvent);
       sanitizeSelection();
     }
-    if (message.type === "error") showToast(message.payload.message);
+    if (message.type === "error") {
+      showToast(message.payload.message);
+      if (
+        message.payload.message.includes("登录") ||
+        message.payload.message.includes("会话") ||
+        message.payload.message.includes("钱包")
+      ) {
+        state.authError = message.payload.message;
+        logout(false);
+        return;
+      }
+    }
     render();
   });
   state.ws.addEventListener("close", () => {
-    setTimeout(connect, 1000);
+    state.ws = null;
+    state.authenticated = false;
+    if (state.session?.token) setTimeout(connect, 1000);
     render();
   });
 }
@@ -62,6 +110,153 @@ function showToast(text) {
       render();
     }
   }, 2600);
+}
+
+function getPhantom() {
+  const solana = window?.phantom?.solana || window?.solana;
+  return solana?.isPhantom ? solana : null;
+}
+
+function bytesToBase64(bytes) {
+  const binary = Array.from(bytes, (b) => String.fromCharCode(b)).join("");
+  return btoa(binary);
+}
+
+const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+function bytesToBase58(bytes) {
+  const arr = Array.from(bytes);
+  let zeros = 0;
+  while (zeros < arr.length && arr[zeros] === 0) zeros += 1;
+  const digits = [0];
+  for (let i = zeros; i < arr.length; i += 1) {
+    let carry = arr[i];
+    for (let j = 0; j < digits.length; j += 1) {
+      carry += digits[j] << 8;
+      digits[j] = carry % 58;
+      carry = (carry / 58) | 0;
+    }
+    while (carry > 0) {
+      digits.push(carry % 58);
+      carry = (carry / 58) | 0;
+    }
+  }
+  let result = "1".repeat(zeros);
+  for (let i = digits.length - 1; i >= 0; i -= 1) result += BASE58_ALPHABET[digits[i]];
+  return result;
+}
+
+// Phantom's injected provider and the wallet-standard return different shapes,
+// so probe every place the address might live and normalize it to base58.
+function resolveWalletAddress(output, solana) {
+  const candidates = [
+    output?.account?.address,
+    output?.address,
+    output?.publicKey,
+    output?.account?.publicKey,
+    solana?.publicKey
+  ];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    if (typeof candidate === "string") return candidate;
+    if (typeof candidate.toBase58 === "function") return candidate.toBase58();
+    if (candidate instanceof Uint8Array || Array.isArray(candidate)) return bytesToBase58(candidate);
+    if (typeof candidate.toString === "function") {
+      const text = candidate.toString();
+      if (text && text !== "[object Object]") return text;
+    }
+  }
+  return null;
+}
+
+function logout(reload = true) {
+  clearSession();
+  state.session = null;
+  state.wallet = null;
+  state.authenticated = false;
+  state.room = null;
+  state.authError = "";
+  if (state.ws) {
+    state.ws.close();
+    state.ws = null;
+  }
+  if (reload) location.reload();
+  else render();
+}
+
+async function loginWithPhantom() {
+  const solana = getPhantom();
+  if (!solana) {
+    state.authError = "未检测到 Phantom 钱包，请先安装。";
+    render();
+    return;
+  }
+  state.authLoading = true;
+  state.authError = "";
+  render();
+  try {
+    const challengeRes = await fetch("/api/auth/challenge");
+    if (!challengeRes.ok) throw new Error("获取登录挑战失败。");
+    const { nonce } = await challengeRes.json();
+
+    let address;
+    let signedMessage;
+    let signature;
+
+    if (typeof solana.signIn === "function") {
+      const output = await solana.signIn({
+        domain: location.host,
+        // SIWS requires an ASCII statement; non-ASCII text makes Phantom reject the request.
+        statement: "Sign in to Dual Digits",
+        nonce
+      });
+      address = resolveWalletAddress(output, solana);
+      if (!address) {
+        throw new Error(`无法获取钱包地址。返回字段：${Object.keys(output || {}).join(", ") || "空"}`);
+      }
+      signedMessage = bytesToBase64(output.signedMessage);
+      signature = bytesToBase64(output.signature);
+    } else {
+      const connection = await solana.connect({ onlyIfTrusted: false });
+      address = resolveWalletAddress(connection, solana);
+      if (!address) throw new Error("无法获取钱包地址。");
+      const message = new TextEncoder().encode(
+        `Dual Digits login request\nnonce: ${nonce}\nhost: ${location.host}`
+      );
+      const signed = await solana.signMessage(message, "utf8");
+      signedMessage = bytesToBase64(message);
+      signature = bytesToBase64(signed.signature);
+    }
+
+    const verifyRes = await fetch("/api/auth/verify", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ address, signedMessage, signature, nonce })
+    });
+    const data = await verifyRes.json();
+    if (!data.success) throw new Error(data.error || "登录验证失败。");
+
+    state.session = {
+      clientId: data.clientId,
+      token: data.token,
+      wallet: data.wallet,
+      name: data.name
+    };
+    state.wallet = data.wallet;
+    if (!state.name) {
+      state.name = data.name;
+      localStorage.setItem("dual-digits-name", state.name);
+    }
+    saveSession(state.session);
+    state.authLoading = false;
+    state.authError = "";
+    connect();
+    render();
+  } catch (error) {
+    state.authLoading = false;
+    state.authError = error.message || "登录失败。";
+    render();
+  }
 }
 
 function teamName(team, playerCount = state.room?.playerCount || state.playerCount) {
@@ -344,6 +539,7 @@ function consumeEvent(event) {
 }
 
 function render() {
+  const authed = state.authenticated;
   app.innerHTML = `
     <div class="shell">
       <header class="topbar">
@@ -355,16 +551,17 @@ function render() {
           </div>
         </div>
         <div class="room-actions">
+          ${renderWalletWidget()}
           <div class="action-row create-row">
             <select class="mode-select" title="选择游戏人数">
               <option value="2" ${state.playerCount === 2 ? "selected" : ""}>双人对战</option>
               <option value="4" ${state.playerCount === 4 ? "selected" : ""}>四人 2V2</option>
             </select>
-            <button class="primary" data-action="create">创建房间</button>
+            <button class="primary" data-action="create" ${authed ? "" : "disabled"}>创建房间</button>
           </div>
           <div class="action-row join-row">
-            <input class="join-code" placeholder="房间码" value="${escapeHtml(state.formCode || "")}" />
-            <button data-action="join">加入</button>
+            <input class="join-code" placeholder="房间码" value="${escapeHtml(state.formCode || "")}" ${authed ? "" : "disabled"} />
+            <button data-action="join" ${authed ? "" : "disabled"}>加入</button>
           </div>
           <button class="rules-button" data-action="rules">查看规则</button>
         </div>
@@ -382,13 +579,53 @@ function render() {
   bindEvents();
 }
 
+function shortWallet(address) {
+  if (!address) return "未连接";
+  if (address.length <= 12) return address;
+  return `${address.slice(0, 4)}…${address.slice(-4)}`;
+}
+
+function renderWalletWidget() {
+  const hasPhantom = Boolean(getPhantom());
+  const sessionPending = state.session?.token && !state.authenticated;
+
+  if (state.authenticated) {
+    return `
+      <div class="wallet-widget connected">
+        <span class="wallet-pill" title="${escapeHtml(state.wallet || "")}">
+          <span class="phantom-icon">👻</span>
+          <span class="wallet-addr">${escapeHtml(shortWallet(state.wallet))}</span>
+        </span>
+        <button class="wallet-logout" data-action="logout" title="退出登录">退出</button>
+      </div>
+    `;
+  }
+
+  const label = state.authLoading ? "连接中…" : sessionPending ? "恢复中…" : "连接钱包";
+  const disabled = !hasPhantom || state.authLoading || sessionPending;
+  return `
+    <div class="wallet-widget">
+      <button class="primary connect-wallet" data-action="phantom-login" ${disabled ? "disabled" : ""}>
+        <span class="phantom-icon">👻</span> ${label}
+      </button>
+      ${!hasPhantom ? `<a class="wallet-hint warning" href="https://phantom.app/" target="_blank" rel="noopener">未检测到 Phantom，点此安装</a>` : ""}
+      ${state.authError ? `<span class="wallet-hint warning">${escapeHtml(state.authError)}</span>` : ""}
+    </div>
+  `;
+}
+
 function renderLobbyPanel() {
   const room = state.room;
+  const online = state.ws?.readyState === WebSocket.OPEN;
+  const statusText = online ? "在线" : state.authenticated ? "重连中" : "未连接";
+  const emptyHint = state.authenticated
+    ? `先选择双人或四人模式，再创建房间。部署到服务器后，大家访问同一个网页地址，用房间码加入。`
+    : `点击右上角“连接钱包”，登录后即可创建或加入房间。`;
   return `
     <aside class="panel">
       <div class="panel-head">
         <h2>房间</h2>
-        <span class="status-pill"><span class="dot ${state.ws?.readyState === WebSocket.OPEN ? "on" : ""}"></span>${state.ws?.readyState === WebSocket.OPEN ? "在线" : "重连中"}</span>
+        <span class="status-pill"><span class="dot ${online ? "on" : ""}"></span>${statusText}</span>
       </div>
       <div class="panel-body">
         <div class="field">
@@ -399,7 +636,7 @@ function renderLobbyPanel() {
           <label>当前房间</label>
           <div class="code">${room ? room.code : "-----"}</div>
         </div>
-        ${room ? renderSeats(room) : `<p class="hint">先选择双人或四人模式，再创建房间。部署到服务器后，大家访问同一个网页地址，用房间码加入。</p>`}
+        ${room ? renderSeats(room) : `<p class="hint">${emptyHint}</p>`}
         <div class="mini-actions" style="margin-top: 14px;">
           <button class="primary" data-action="start" ${!room || room.phase !== "lobby" || activePlayers(room).some((p) => !p.occupied) ? "disabled" : ""}>开始</button>
           <button data-action="stand" ${!room || room.phase !== "lobby" || !myPlayer() ? "disabled" : ""}>离座</button>
@@ -640,6 +877,7 @@ function bindEvents() {
     element.addEventListener("click", (event) => {
       const action = element.dataset.action;
       if (action === "close-rules" && element.classList.contains("modal-backdrop") && event.target !== element) return;
+      if (action === "phantom-login") loginWithPhantom();
       if (action === "create") send("create", { playerCount: state.playerCount });
       if (action === "join") send("join", { code: state.formCode });
       if (action === "sit") send("sit", { slot: Number(element.dataset.slot), name: state.name });
@@ -658,6 +896,7 @@ function bindEvents() {
         state.showRules = false;
         render();
       }
+      if (action === "logout") logout();
     });
   });
   const codeInput = app.querySelector(".join-code");
@@ -693,5 +932,14 @@ function escapeHtml(value) {
     .replaceAll("'", "&#039;");
 }
 
-connect();
-render();
+function init() {
+  const stored = state.session;
+  if (stored?.token) {
+    state.wallet = stored.wallet;
+    if (!state.name && stored.name) state.name = stored.name;
+    connect();
+  }
+  render();
+}
+
+init();

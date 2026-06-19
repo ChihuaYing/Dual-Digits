@@ -7,6 +7,7 @@
 需要 Node.js 20 或更高版本。
 
 ```bash
+npm install
 npm start
 ```
 
@@ -18,7 +19,8 @@ http://localhost:3000
 
 ## 游戏方式
 
-1. 一名玩家先选择双人对战或四人 2V2，然后创建房间。
+1. 使用 Phantom（Solana）钱包登录。只适配 Phantom，未安装钱包时会提示安装。
+2. 一名玩家先选择双人对战或四人 2V2，然后创建房间。
 2. 复制房间码给其他玩家。
 3. 对应人数的玩家分别入座后点击开始。
 4. 回合按座位号轮流行动；阵亡玩家会被跳过。
@@ -102,13 +104,27 @@ server {
 ## 文件结构
 
 ```text
-server.js          Node 原生 HTTP + WebSocket 服务端
+server.js          Node 原生 HTTP + WebSocket 服务端，包含 Phantom/Solana 登录接口
 public/index.html  网页入口
 public/styles.css  视觉样式
-public/app.js      客户端交互逻辑
-package.json       启动脚本
+public/app.js      客户端交互逻辑、Phantom 登录
+package.json       启动脚本与依赖
 ```
 
 ## 说明
 
-项目没有第三方运行时依赖，适合直接部署到 VPS、云服务器、Render、Railway、Fly.io 等支持 Node 服务的环境。
+项目引入了两个小型运行时依赖：`bs58` 用于 Base58 编解码，`tweetnacl` 用于 Ed25519 签名验证。其余部分仍保持原生 Node.js，适合直接部署到 VPS、云服务器、Render、Railway、Fly.io 等支持 Node 服务的环境。
+
+### 登录说明
+
+- 仅适配 Phantom 的 SVM（Solana）钱包。登录入口在页面右上角“连接钱包”。
+- 优先使用 Phantom 的 `signIn`（Solana Sign-In）接口；若不可用则回退到 `signMessage`。
+- 服务端使用一次性 `nonce` 挑战校验签名，验证通过后返回会话 token，后续 WebSocket 通信通过 token 识别用户。
+- 钱包地址默认显示为 shortened 形式（前 4 位 + … + 后 4 位），可在房间内修改昵称。
+
+### 会话与断线重连
+
+- 会话 token 保存在 `sessionStorage`（按标签页隔离），刷新页面不会断线，但关闭标签页后需要重新连接钱包。
+- 之所以不用 `localStorage`：它在同一浏览器的所有标签页之间共享，会让两个标签页变成同一个玩家，无法在同一浏览器里开两个页面自己和自己对战。
+- 座位归属于钱包地址。用同一个钱包重新登录（即使是关闭标签页后的新会话）会自动回到原房间并接管原座位，从而继续对局。
+- 同一钱包在两个标签页分别登录会得到两个独立会话，可以坐在不同座位实现自我对战；想这样玩时请用“新开标签页”而不是“复制标签页”（复制会连 `sessionStorage` 一起复制）。

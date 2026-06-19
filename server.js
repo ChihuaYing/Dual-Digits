@@ -2,13 +2,108 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const nacl = require("tweetnacl");
+const bs58 = require("bs58").default;
 
 const PORT = Number(process.env.PORT || 3000);
 const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_ROOMS = 200;
 const ROOM_TTL_MS = 1000 * 60 * 60 * 6;
+const CHALLENGE_TTL_MS = 1000 * 60 * 5;
+const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7;
 
 const rooms = new Map();
+const sessions = new Map();
+const challenges = new Map();
+
+function shortWallet(address) {
+  if (!address || address.length < 12) return address || "未知";
+  return `${address.slice(0, 4)}...${address.slice(-4)}`;
+}
+
+function createSession(wallet) {
+  const clientId = id();
+  const token = id(32);
+  const name = shortWallet(wallet);
+  const session = { clientId, token, wallet, name, createdAt: Date.now() };
+  sessions.set(token, session);
+  return session;
+}
+
+function cleanupSessions() {
+  const now = Date.now();
+  for (const [token, session] of sessions.entries()) {
+    if (now - session.createdAt > SESSION_TTL_MS) sessions.delete(token);
+  }
+  for (const [nonce, challenge] of challenges.entries()) {
+    if (now - challenge.createdAt > CHALLENGE_TTL_MS) challenges.delete(nonce);
+  }
+}
+
+function parseJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      try {
+        const text = Buffer.concat(chunks).toString("utf8");
+        resolve(text ? JSON.parse(text) : {});
+      } catch (error) {
+        reject(error);
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function sendJson(res, status, data) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(body)
+  });
+  res.end(body);
+}
+
+function makeChallenge(host) {
+  // Sign-In With Solana requires an alphanumeric nonce, so use hex (not base64url).
+  const nonce = crypto.randomBytes(16).toString("hex");
+  challenges.set(nonce, { host, createdAt: Date.now() });
+  return nonce;
+}
+
+function verifySolanaSignature(address, signedMessage, signature) {
+  let publicKey;
+  try {
+    publicKey = bs58.decode(address);
+  } catch {
+    return false;
+  }
+  if (publicKey.length !== 32 || signature.length !== 64) return false;
+  return nacl.sign.detached.verify(signedMessage, signature, publicKey);
+}
+
+function verifyLoginMessage(host, address, nonce, rawText) {
+  const text = rawText.replace(/\r\n/g, "\n");
+
+  // Solana Sign-In standard message
+  if (text.startsWith(`${host} wants you to sign in with your Solana account:`)) {
+    const lines = text.split("\n");
+    const domain = lines[0].replace(" wants you to sign in with your Solana account:", "").trim();
+    const account = lines[1]?.trim();
+    const nonceMatch = text.match(/Nonce:\s*(\S+)/);
+    if (domain !== host) return false;
+    if (account !== address) return false;
+    if (!nonceMatch || nonceMatch[1] !== nonce) return false;
+    return true;
+  }
+
+  // Fallback signMessage format
+  const expected = `Dual Digits login request\nnonce: ${nonce}\nhost: ${host}`;
+  if (text === expected) return true;
+
+  return false;
+}
 
 const mimeTypes = {
   ".html": "text/html; charset=utf-8",
@@ -38,6 +133,7 @@ function makePlayer(slot, playerCount = 4) {
     name: `玩家 ${slot + 1}`,
     connected: false,
     clientId: null,
+    wallet: null,
     turnsTaken: 0,
     digits: [
       { value: 1, alive: true },
@@ -230,6 +326,7 @@ function leaveSeat(room, clientId) {
   const name = player.name;
   player.clientId = null;
   player.connected = false;
+  player.wallet = null;
   player.name = `玩家 ${player.slot + 1}`;
   player.turnsTaken = 0;
   player.digits = [
@@ -238,6 +335,28 @@ function leaveSeat(room, clientId) {
   ];
   room.log.unshift({ at: Date.now(), text: `${name} 离开了 ${player.slot + 1} 号位。` });
   room.updatedAt = Date.now();
+}
+
+// A wallet owns its seat. When the same wallet reconnects (a brand-new session
+// with a new clientId, e.g. after closing the tab), rebind its seat to the new
+// session so the player can keep playing. Prefer a disconnected seat so two
+// tabs sharing one wallet (self-play) each reclaim the right seat.
+function reclaimSeat(room, wallet, clientId) {
+  if (!wallet) return null;
+  const owned = room.players.filter((player) => player.wallet === wallet);
+  if (owned.length === 0) return null;
+  // A seat is reclaimable when no live socket currently controls it. Using the
+  // socket map (not just the connected flag) is robust against a stale flag if
+  // the old socket's close has not been processed yet.
+  const hasLiveSocket = (player) => Boolean(player.clientId) && room.sockets.has(player.clientId);
+  const seat =
+    owned.find((player) => player.clientId === clientId) ||
+    owned.find((player) => !hasLiveSocket(player)) ||
+    null;
+  if (!seat) return null;
+  seat.clientId = clientId;
+  seat.connected = true;
+  return seat;
 }
 
 function startRoom(room) {
@@ -443,23 +562,73 @@ function cleanupRooms() {
   }
 }
 
-function handleHttp(req, res) {
+async function handleHttp(req, res) {
+  cleanupSessions();
+
   const url = new URL(req.url, `http://${req.headers.host}`);
-  let pathname = decodeURIComponent(url.pathname);
-  if (pathname === "/") pathname = "/index.html";
-  const filePath = path.normalize(path.join(PUBLIC_DIR, pathname));
-  if (!filePath.startsWith(PUBLIC_DIR)) {
+  const pathname = decodeURIComponent(url.pathname);
+  const host = req.headers.host || url.host;
+
+  if (pathname === "/api/auth/challenge" && req.method === "GET") {
+    const nonce = makeChallenge(host);
+    return sendJson(res, 200, { nonce });
+  }
+
+  if (pathname === "/api/auth/verify" && req.method === "POST") {
+    try {
+      const body = await parseJsonBody(req);
+      const address = String(body.address || "").trim();
+      const nonce = String(body.nonce || "").trim();
+      const signedMessage = body.signedMessage ? Buffer.from(String(body.signedMessage), "base64") : null;
+      const signature = body.signature ? Buffer.from(String(body.signature), "base64") : null;
+
+      const challenge = challenges.get(nonce);
+      if (!challenge || challenge.host !== host) {
+        return sendJson(res, 401, { success: false, error: "登录请求已过期，请重试。" });
+      }
+
+      if (!address || !signedMessage || !signature) {
+        return sendJson(res, 400, { success: false, error: "缺少登录参数。" });
+      }
+
+      const messageText = signedMessage.toString("utf8");
+      if (!verifyLoginMessage(host, address, nonce, messageText)) {
+        return sendJson(res, 401, { success: false, error: "签名消息校验失败。" });
+      }
+
+      if (!verifySolanaSignature(address, signedMessage, signature)) {
+        return sendJson(res, 401, { success: false, error: "钱包签名验证失败。" });
+      }
+
+      challenges.delete(nonce);
+      const session = createSession(address);
+      return sendJson(res, 200, {
+        success: true,
+        clientId: session.clientId,
+        token: session.token,
+        wallet: session.wallet,
+        name: session.name
+      });
+    } catch (error) {
+      return sendJson(res, 400, { success: false, error: error.message || "登录失败。" });
+    }
+  }
+
+  let filePath = pathname;
+  if (filePath === "/") filePath = "/index.html";
+  const resolvedPath = path.normalize(path.join(PUBLIC_DIR, filePath));
+  if (!resolvedPath.startsWith(PUBLIC_DIR)) {
     res.writeHead(403);
     res.end("Forbidden");
     return;
   }
-  fs.readFile(filePath, (error, data) => {
+  fs.readFile(resolvedPath, (error, data) => {
     if (error) {
       res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
       res.end("Not found");
       return;
     }
-    const ext = path.extname(filePath);
+    const ext = path.extname(resolvedPath);
     res.writeHead(200, { "content-type": mimeTypes[ext] || "application/octet-stream" });
     res.end(data);
   });
@@ -543,21 +712,27 @@ function handleWs(socket, req) {
   );
   attachSocketHelpers(socket);
 
-  const clientId = id();
+  let clientId = null;
+  let client = null;
   let room = null;
   let buffer = Buffer.alloc(0);
 
   const leave = () => {
     if (!room) return;
-    room.sockets.delete(clientId);
-    for (const player of room.players) {
-      if (player.clientId === clientId) {
-        player.connected = false;
-        room.log.unshift({ at: Date.now(), text: `${player.name} 暂时离线。` });
+    // On refresh the reloaded page may reconnect before this socket's close
+    // fires. Only tear down if this socket is still the active one for the
+    // client, otherwise we would kick the freshly reconnected tab.
+    if (room.sockets.get(clientId) === socket) {
+      room.sockets.delete(clientId);
+      for (const player of room.players) {
+        if (player.clientId === clientId) {
+          player.connected = false;
+          room.log.unshift({ at: Date.now(), text: `${player.name} 暂时离线。` });
+        }
       }
+      room.updatedAt = Date.now();
+      broadcast(room);
     }
-    room.updatedAt = Date.now();
-    broadcast(room);
     room = null;
   };
 
@@ -572,6 +747,39 @@ function handleWs(socket, req) {
       }
       try {
         const { type, payload = {} } = JSON.parse(message.text);
+        if (type === "identify") {
+          if (clientId) throw new Error("已经认证。");
+          const token = String(payload.token || "").trim();
+          client = sessions.get(token);
+          if (!client) {
+            sendError(socket, "会话已失效，请重新登录。");
+            socket.end();
+            return;
+          }
+          clientId = client.clientId;
+
+          let foundRoom = null;
+          for (const r of rooms.values()) {
+            if (r.players.some((p) => p.wallet === client.wallet)) {
+              foundRoom = r;
+              break;
+            }
+          }
+          if (foundRoom) {
+            room = foundRoom;
+            reclaimSeat(room, client.wallet, clientId);
+            room.sockets.set(clientId, socket);
+            room.updatedAt = Date.now();
+            send(socket, "session", { clientId, code: room.code, wallet: client.wallet, name: client.name });
+            broadcast(room);
+          } else {
+            send(socket, "session", { clientId, wallet: client.wallet, name: client.name });
+          }
+          continue;
+        }
+
+        if (!clientId) throw new Error("请先使用钱包登录。");
+
         if (type === "create") {
           cleanupRooms();
           const code = roomCode();
@@ -579,15 +787,16 @@ function handleWs(socket, req) {
           room = makeRoom(code, playerCount);
           rooms.set(code, room);
           room.sockets.set(clientId, socket);
-          send(socket, "session", { clientId, code });
+          send(socket, "session", { clientId, code, wallet: client.wallet, name: client.name });
           broadcast(room);
         } else if (type === "join") {
           const code = String(payload.code || "").trim().toUpperCase();
           room = rooms.get(code);
           if (!room) throw new Error("房间不存在。");
+          reclaimSeat(room, client.wallet, clientId);
           room.sockets.set(clientId, socket);
           room.updatedAt = Date.now();
-          send(socket, "session", { clientId, code });
+          send(socket, "session", { clientId, code, wallet: client.wallet, name: client.name });
           broadcast(room);
         } else if (type === "sit") {
           if (!room) throw new Error("请先创建或加入房间。");
@@ -596,14 +805,19 @@ function handleWs(socket, req) {
           if (!player) throw new Error("座位不存在。");
           if (slot >= room.playerCount) throw new Error("这个座位未在当前模式启用。");
           if (player.clientId && player.clientId !== clientId && player.connected) throw new Error("这个座位已经有人了。");
+          if (player.wallet && player.wallet !== client.wallet && player.clientId && player.clientId !== clientId) {
+            throw new Error("这个座位属于其他钱包。");
+          }
           const current = room.players.find((item) => item.clientId === clientId);
           if (current && current !== player) {
             current.clientId = null;
             current.connected = false;
+            current.wallet = null;
           }
           player.clientId = clientId;
           player.connected = true;
-          player.name = clampName(payload.name || player.name);
+          player.wallet = client.wallet;
+          player.name = clampName(payload.name || client.name || player.name);
           room.log.unshift({ at: Date.now(), text: `${player.name} 坐上了 ${slot + 1} 号位。` });
           broadcast(room);
         } else if (type === "stand") {
@@ -612,9 +826,13 @@ function handleWs(socket, req) {
           broadcast(room);
         } else if (type === "rename") {
           if (!room) throw new Error("请先加入房间。");
-          const player = room.players.find((item) => item.clientId === clientId);
-          if (!player) throw new Error("旁观者不能改玩家名。");
-          player.name = clampName(payload.name);
+          const seated = room.players.find((item) => item.clientId === clientId);
+          if (!seated) throw new Error("旁观者不能改玩家名。");
+          const newName = clampName(payload.name);
+          client.name = newName;
+          for (const player of room.players) {
+            if (player.clientId === clientId) player.name = newName;
+          }
           broadcast(room);
         } else if (type === "start") {
           if (!room) throw new Error("请先加入房间。");
